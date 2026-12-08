@@ -1,0 +1,18 @@
+#!/bin/sh
+# Mock ssh for the tests: understands the options tkrellm passes, logs the command line,
+# and runs the "remote" command locally with the shell (like sshd would), with stdin and
+# stdout connected. MOCK_SSH_FAIL=<text> makes it fail like an authentication error.
+# MOCK_REMOTE_LC=<locale> sets LC_ALL for the remote command.
+echo "$*" >> "${MOCK_SSH_LOG:-/dev/null}"
+if [ -n "$MOCK_SSH_FAIL" ]; then echo "$MOCK_SSH_FAIL" >&2; exit 255; fi
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -T)  shift ;;
+        -o|-p|-i|-J|-l) shift 2 ;;
+        --)  shift; break ;;
+        *)   break ;;
+    esac
+done
+host=$1; shift
+[ -n "$MOCK_REMOTE_LC" ] && export LC_ALL="$MOCK_REMOTE_LC"
+exec sh -c "$*"

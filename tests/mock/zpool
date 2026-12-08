@@ -1,0 +1,51 @@
+#!/bin/sh
+# Mock zpool with four pools in different states.
+case "$1" in
+list)
+  printf 'tank\t2985000000000\t1200000000000\tONLINE\n'
+  printf 'backup\t8000000000000\t7400000000000\tDEGRADED\n'
+  printf 'scratch\t500000000000\t100000000000\tONLINE\n'
+  printf 'media\t6000000000000\t5000000000000\tONLINE\n'
+  printf 'unavail\t-\t-\tUNAVAIL\n'
+  ;;
+status)
+  cat <<'EOT'
+  pool: tank
+ state: ONLINE
+  scan: scrub in progress since Sun Nov 22 00:24:00 2026
+	1.20T scanned at 500M/s, 800G issued at 330M/s, 2.70T total
+	0B repaired, 29.63% done, 02:35:12 to go
+config:
+
+errors: No known data errors
+
+  pool: backup
+ state: DEGRADED
+  scan: scrub repaired 0B in 00:45:12 with 0 errors on Sun Nov 22 00:57:12 2026
+config:
+
+errors: No known data errors
+
+  pool: scratch
+ state: ONLINE
+  scan: scrub repaired 0B in 00:01:12 with 0 errors on Sun Nov 22 00:57:12 2026
+config:
+
+errors: No known data errors
+
+  pool: media
+ state: ONLINE
+  scan: scrub repaired 0B in 05:01:12 with 3 errors on Sun Nov 22 00:57:12 2026
+config:
+
+errors: 3 data errors, use '-v' for a list
+
+  pool: unavail
+ state: UNAVAIL
+  scan: none requested
+config:
+
+errors: No known data errors
+EOT
+  ;;
+esac

@@ -1,0 +1,4 @@
+#!/bin/sh
+# tclsh that believes it is in Japan (UTC+9, POSIX TZ string so no zoneinfo is needed)
+export TZ=JST-9
+exec tclsh "$@"

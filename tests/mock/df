@@ -1,0 +1,13 @@
+#!/bin/sh
+# Mock df: a fixed table; MOCK_DF_SLOW=1 hangs (but dies on SIGTERM).
+if [ -n "$MOCK_DF_SLOW" ]; then sleep 300; exit 0; fi
+cat <<'EOT'
+Filesystem        1024-blocks      Used  Available Capacity Mounted on
+/dev/nvme0n1p2      488245288 190000000  273000000      42% /
+/dev/sda1          1951000000 1700000000 251000000     88% /mnt/data
+/dev/sdb1           500000000  470000000  30000000      94% /mnt/some/very/long/mountpoint/name
+server:/export       10000000   5000000   5000000      50% /nfs/share
+tmpfs                 4000000         0   4000000       0% /dev/shm
+/dev/loop3               1000      1000          0     100% /snap/core/1
+/dev/sda1          1951000000 1700000000 251000000     88% /bind/of/data
+EOT
