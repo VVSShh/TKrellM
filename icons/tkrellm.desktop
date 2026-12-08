@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=tkrellm
+GenericName=System monitor
+Comment=GKrellM-style system monitor in Tcl/Tk
+Exec=wish /path/to/tkrellm.tcl
+Icon=tkrellm
+Terminal=false
+Categories=System;Monitor;
+Keywords=monitor;system;cpu;memory;network;gkrellm;
