@@ -10,33 +10,29 @@ namespace eval ::tkrellm::p::disk {
 
     # ====================== runs on the monitored machine ======================
 
-    # prev  {bytes read, bytes written} counters at the previous sample
-    # tot   bytes transferred since the agent started (not since boot)
     variable prev {} tot {r 0 w 0}
 
     proc collect {dt} {
         variable prev; variable tot
-        # Which devices to count: whole disks (sda, nvme0n1, mmcblk0, ...) but not
-        # their partitions, which would count everything twice. A regular
-        # expression, changeable in the settings file.
         set match [pget disk match {^(sd[a-z]+|vd[a-z]+|xvd[a-z]+|hd[a-z]+|nvme\d+n\d+|mmcblk\d+)$}]
         set r 0
         set w 0
-        # Fields: major minor name, then counters. Field 5 is sectors read and field
-        # 9 is sectors written; the kernel always counts sectors as 512 bytes.
         foreach line [split [slurp /proc/diskstats] \n] {
             set f [string trim $line]
             if {[llength $f] < 10} continue
             if {![regexp -- $match [lindex $f 2]]} continue
-            set r [expr {$r + [lindex $f 5] * 512}]
-            set w [expr {$w + [lindex $f 9] * 512}]
+            set rs [lindex $f 5]
+            set ws [lindex $f 9]
+            if {![string is wideinteger -strict $rs] || $rs < 0} continue
+            if {![string is wideinteger -strict $ws] || $ws < 0} continue
+            set r [expr {$r + $rs * 512}]
+            set w [expr {$w + $ws * 512}]
         }
         set res ""
-        # A rate needs a previous reading, so the first call only stores the counters.
         if {[llength $prev] && $dt > 0} {
             lassign $prev pr pw
-            set dr [expr {max(0, $r - $pr)}]
-            set dw [expr {max(0, $w - $pw)}]
+            set dr [expr {$r >= $pr ? $r - $pr : 0}]
+            set dw [expr {$w >= $pw ? $w - $pw : 0}]
             dict incr tot r $dr
             dict incr tot w $dw
             set res [dict create r [format %.0f [expr {$dr / $dt}]] \
@@ -47,12 +43,8 @@ namespace eval ::tkrellm::p::disk {
         return $res
     }
 
-    # ============================ runs on the display ==========================
-
     variable chart ""
 
-    # Stacked read (bottom) and write (top) bars, so a bar's height is the total throughput;
-    # auto-scaled (never below 64 KB/s).
     proc build {f fa} {
         variable chart
         set chart [::tkrellm::chart::create $f.disk -title Disk -series {rd wr} \
@@ -69,7 +61,6 @@ namespace eval ::tkrellm::p::disk {
     }
 }
 
-# Order 50.
 tkrellm::register disk -title "Disk I/O" -order 50 \
     -collect ::tkrellm::p::disk::collect \
     -build ::tkrellm::p::disk::build -show ::tkrellm::p::disk::show
