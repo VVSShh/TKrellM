@@ -49,7 +49,7 @@ package require Tk 8.6
 # defined below and do not touch these variables directly.
 namespace eval tkrellm {
     # Program version (shown in the menu's About box).
-    variable version 3.0.1
+    variable version 3.0
     # Directory this file lives in (following a symlink); plugins/ and themes/ are
     # looked up next to it.
     variable script [file normalize [info script]]

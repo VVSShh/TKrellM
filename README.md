@@ -1,6 +1,6 @@
-# tkrellm 3.0.1
+# tkrellm 3.0
 
-A GKrellM-style system monitor in Tcl/Tk. Version 3.0.1 is split in two halves, so the window
+A GKrellM-style system monitor in Tcl/Tk. Version 3 is split in two halves, so the window
 can sit on one machine while it watches another:
 
 ```
@@ -16,12 +16,7 @@ One window watches one machine. The display streams the agent's code (and all pl
 into a `tclsh` on the monitored machine, so **nothing is installed there except `tclsh`**,
 and both halves always match.
 
-## What's changed in 3.0.1
-
-- Improved network and disk counter handling after counter resets or interface/device replacement.
-- Added wide-integer validation for `/proc` counters to avoid 32-bit overflow and invalid samples.
-- Filesystem meters now deduplicate by mount point instead of hiding separate bind mounts or btrfs subvolumes.
-- CPU panels now clear stale core samples when data no longer includes per-core values and clamp displayed core percentages to 0–100.
+![remote session, connected and after losing the connection](preview-remote.png)
 
 ## Quick start
 
