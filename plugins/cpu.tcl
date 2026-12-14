@@ -31,6 +31,7 @@ namespace eval ::tkrellm::p::cpu {
         # The file can be changed with the setting plugins {cpu {stat /path}} (to watch a
         # container's procfs, or for tests).
         foreach line [split [slurp [pget cpu stat /proc/stat]] \n] {
+            if {![string match "cpu*" $line]} continue
             if {![regexp {^(cpu\d*)\s+(.+)$} $line -> name rest]} continue
             # The first eight counters: user nice system idle iowait irq softirq
             # steal. Older kernels report fewer, so pad with zeros.
@@ -95,8 +96,9 @@ namespace eval ::tkrellm::p::cpu {
         # The core count comes from the monitored machine: keep it sane.
         set n [expr {min(512, [dict get $fa cores])}]
         if {$n > 1} {
-            set cores [newCanvas $f.cores [px 16] -bg bg \
-                -pack [list -fill x -padx [px 2] -pady [px 2]]]
+            set p2 [px 2]
+            set cores [newCanvas $f.cores [px 16] -bg bg -wpad [expr {2 * $p2}] \
+                -pack [list -fill x -padx $p2 -pady $p2]]
             # One rectangle per core; drawCores moves and recolors them.
             for {set i 0} {$i < $n} {incr i} {
                 lappend coreItems [$cores create rectangle 0 0 0 0 -outline "" -fill [color ok]]
@@ -124,7 +126,12 @@ namespace eval ::tkrellm::p::cpu {
         set i 0
         foreach v $coreVals item $coreItems {
             if {$item eq ""} break
-            set bh [expr {($h - 2) * $v / 100.0}]
+            if {$v eq "" || ![string is double -strict $v]} {
+                $cores coords $item 0 0 0 0
+                incr i
+                continue
+            }
+            set bh [expr {($h - 2) * min(100.0, max(0.0, $v)) / 100.0}]
             $cores coords $item $x [expr {$h - 1}] [expr {$x + $bw}] [expr {$h - 1 - $bh}]
             set clr [heat $v]
             if {$clr ne [lindex $coreFill $i]} {

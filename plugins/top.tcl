@@ -60,7 +60,7 @@ namespace eval ::tkrellm::p::top {
         # Reading /proc/<pid>/stat for every process costs time proportional to the
         # number of processes, so spend at most about 5% of wall-clock time here:
         # after a slow scan wait at least 20 times as long as it took.
-        set t0 [clock milliseconds]
+        set t0 [nowms]
         if {$cost > 0 && $t0 - $tEnd < 20 * $cost} { return "" }
         set dt [expr {$tPrev ? ($t0 - $tPrev) / 1000.0 : 0}]
         set tPrev $t0
@@ -106,7 +106,7 @@ namespace eval ::tkrellm::p::top {
 
         set res [dict create count [llength $procs] \
             procs [pick $procs 40] groups [groups $procs 30]]
-        set tEnd [clock milliseconds]
+        set tEnd [nowms]
         set cost [expr {$tEnd - $t0}]
         return $res
     }
@@ -176,7 +176,8 @@ namespace eval ::tkrellm::p::top {
     # rows. Everything is created once here; render only changes the text.
     proc build {f fa} {
         variable c; variable n; variable hdrH; variable rh
-        variable cpuW; variable memW; variable gap
+        variable cpuW; variable memW; variable gap; variable nameCache
+        set nameCache {}
         # The row count is a saved setting, limited to 1..20.
         set n [pget top rows 5]
         if {![string is integer -strict $n]} { set n 5 }
@@ -252,17 +253,26 @@ namespace eval ::tkrellm::p::top {
     }
 
     # ellipsize text avail - shorten text with a trailing ellipsis so it is at most
-    # avail pixels wide. Results are cached.
+    # avail pixels wide. Uses binary search and caches results.
     proc ellipsize {text avail} {
         variable nameCache
+        if {$avail <= 0} { return "" }
         set key "$avail|$text"
         if {[dict exists $nameCache $key]} { return [dict get $nameCache $key] }
         set res $text
         if {[font measure tkrellm.small $text] > $avail} {
+            set lo 0
+            set hi [expr {[string length $text] - 1}]
             set res "\u2026"
-            for {set k [expr {[string length $text] - 1}]} {$k > 0} {incr k -1} {
-                set t "[string range $text 0 [expr {$k - 1}]]\u2026"
-                if {[font measure tkrellm.small $t] <= $avail} { set res $t; break }
+            while {$lo < $hi} {
+                set mid [expr {($lo + $hi + 1) / 2}]
+                set t "[string range $text 0 [expr {$mid - 1}]]\u2026"
+                if {[font measure tkrellm.small $t] <= $avail} {
+                    set res $t
+                    set lo $mid
+                } else {
+                    set hi [expr {$mid - 1}]
+                }
             }
         }
         if {[dict size $nameCache] > 400} { set nameCache {} }
@@ -270,25 +280,23 @@ namespace eval ::tkrellm::p::top {
         return $res
     }
 
-    # cmp sort a b - order two rows for the table. Items are {pid name cpu rss count}:
-    # cpu is index 2 and rss index 3. Descending, with the other number as the secondary
-    # key, then name and pid so the result is fully deterministic.
-    proc cmp {sort a b} {
-        if {$sort eq "mem"} {
-            set primary 3
-            set secondary 2
-        } else {
-            set primary 2
-            set secondary 3
-        }
-        foreach i [list $primary $secondary] {
-            set x [lindex $a $i]
-            set y [lindex $b $i]
-            if {![string is double -strict $x]} { set x 0 }
-            if {![string is double -strict $y]} { set y 0 }
-            if {$x > $y} { return -1 }
-            if {$x < $y} { return 1 }
-        }
+    # Order two rows {pid name cpu rss count} with sanitized numeric cpu (2) and rss (3),
+    # descending, with the other number as tiebreaker, then name and pid for determinism.
+    proc cmpCpu {a b} {
+        set d [expr {[lindex $b 2] - [lindex $a 2]}]
+        if {$d != 0} { return [expr {$d > 0 ? 1 : -1}] }
+        set d [expr {[lindex $b 3] - [lindex $a 3]}]
+        if {$d != 0} { return [expr {$d > 0 ? 1 : -1}] }
+        set c [string compare [lindex $a 1] [lindex $b 1]]
+        if {$c != 0} { return $c }
+        return [string compare [lindex $a 0] [lindex $b 0]]
+    }
+
+    proc cmpMem {a b} {
+        set d [expr {[lindex $b 3] - [lindex $a 3]}]
+        if {$d != 0} { return [expr {$d > 0 ? 1 : -1}] }
+        set d [expr {[lindex $b 2] - [lindex $a 2]}]
+        if {$d != 0} { return [expr {$d > 0 ? 1 : -1}] }
         set c [string compare [lindex $a 1] [lindex $b 1]]
         if {$c != 0} { return $c }
         return [string compare [lindex $a 0] [lindex $b 0]]
@@ -310,46 +318,56 @@ namespace eval ::tkrellm::p::top {
         set sort  [pget top sort cpu]
         set group [pget top group 0]
 
-        # Entries are {pid name cpu rss count}. Grouping uses the per-name totals the
-        # monitored machine computed over all processes (no pid, count may exceed 1).
-        set list {}
-        if {$group} {
-            foreach g [dict get $data groups] {
-                lassign $g comm cpu rss cnt
-                lappend list [list "" $comm $cpu $rss $cnt]
-            }
-        } else {
-            foreach p [dict get $data procs] { lappend list [linsert $p end 1] }
-        }
-        # Optional process-name filter (settings file: plugins {top {filter REGEX}}).
-        set filter [pget top filter ""]
-        if {$filter ne ""} {
-            set kept {}
-            foreach item $list {
-                if {[catch {regexp -- $filter [lindex $item 1]} m]} {
-                    if {$filter ne $filterBad} {
-                        set filterBad $filter
-                        warn "top: bad filter \"$filter\": $m"
-                    }
-                    set m 0
-                }
-                if {$m} { lappend kept $item }
-            }
-            set list $kept
-        }
-        # Primary: the chosen column, descending; secondary: the other one. The name
-        # and pid make the order deterministic when both numbers are equal (many idle
-        # processes have exactly 0.0 CPU), so rows do not shuffle on every update.
-        set list [lsort -command [list ::tkrellm::p::top::cmp $sort] $list]
-
         # Header: the process count, and which options are active.
         settext $c title "Top ([dict get $data count])" -color dim
         settext $c hcpu "CPU" -color [expr {$sort eq "cpu" ? "accent" : "dim"}]
         settext $c hmem "MEM" -color [expr {$sort eq "mem" ? "accent" : "dim"}]
         settext $c hgrp "grp" -color [expr {$group ? "accent" : "dim"}]
 
-        # Room left for the name once both number columns are taken out.
         set w [winfo width $c]
+        if {$w < 20} return
+
+        # Optional process-name filter (settings file: plugins {top {filter REGEX}}).
+        # Validate once before filtering instead of inside the per-process loop.
+        set filter [pget top filter ""]
+        set filterOk 1
+        if {$filter ne "" && [catch {regexp -- $filter ""} err]} {
+            if {$filter ne $filterBad} {
+                set filterBad $filter
+                warn "top: bad filter \"$filter\": $err"
+            }
+            set filterOk 0
+        }
+
+        # Entries are {pid name cpu rss count}. Grouping uses the per-name totals the
+        # monitored machine computed over all processes (no pid, count may exceed 1).
+        set list {}
+        if {$filterOk} {
+            if {$group} {
+                foreach g [dict get $data groups] {
+                    lassign $g comm cpu rss cnt
+                    if {$filter ne "" && ![regexp -- $filter $comm]} continue
+                    if {![string is double -strict $cpu]} { set cpu 0.0 }
+                    if {![string is double -strict $rss]} { set rss 0 }
+                    lappend list [list "" $comm $cpu $rss $cnt]
+                }
+            } else {
+                foreach p [dict get $data procs] {
+                    lassign $p pid comm cpu rss
+                    if {$filter ne "" && ![regexp -- $filter $comm]} continue
+                    if {![string is double -strict $cpu]} { set cpu 0.0 }
+                    if {![string is double -strict $rss]} { set rss 0 }
+                    lappend list [list $pid $comm $cpu $rss 1]
+                }
+            }
+        }
+        # Primary: the chosen column, descending; secondary: the other one. The name
+        # and pid make the order deterministic when both numbers are equal (many idle
+        # processes have exactly 0.0 CPU), so rows do not shuffle on every update.
+        set cmp [expr {$sort eq "mem" ? "::tkrellm::p::top::cmpMem" : "::tkrellm::p::top::cmpCpu"}]
+        set list [lsort -command $cmp $list]
+
+        # Room left for the name once both number columns are taken out.
         set avail [expr {$w - [px 4] - [px 5] - $memW - $gap - $cpuW - $gap}]
         for {set i 0} {$i < $n} {incr i} {
             if {$i >= [llength $list]} {

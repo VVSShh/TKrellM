@@ -12,13 +12,21 @@ namespace eval ::tkrellm::p::net {
 
     # prev  {received transmitted} byte counters at the previous sample
     # tot   bytes transferred since the agent started (not since boot)
-    variable prev {} tot {rx 0 tx 0}
+    variable prev {} tot {rx 0 tx 0} exBad ""
 
     proc collect {dt} {
-        variable prev; variable tot
+        variable prev; variable tot; variable exBad
         # Interfaces to ignore: loopback and container or VM bridges by default. A
         # regular expression, changeable in the settings file.
-        set ex [pget net exclude {^(lo|docker|veth|br-|virbr)}]
+        set defEx {^(lo|docker|veth|br-|virbr)}
+        set ex [pget net exclude $defEx]
+        if {[catch {regexp -- $ex ""} err]} {
+            if {$ex ne $exBad} {
+                set exBad $ex
+                warn "net: bad exclude \"$ex\": $err"
+            }
+            set ex $defEx
+        }
         set rx 0
         set tx 0
         # Every interface line looks like "eth0: bytes packets errs ...". Field 0
@@ -27,8 +35,12 @@ namespace eval ::tkrellm::p::net {
         foreach line [split [slurp /proc/net/dev] \n] {
             if {![regexp {^\s*([^:\s]+):\s*(.*)$} $line -> ifc rest]} continue
             if {[regexp -- $ex $ifc]} continue
-            set rx [expr {$rx + [lindex $rest 0]}]
-            set tx [expr {$tx + [lindex $rest 8]}]
+            set cols [regexp -all -inline {\S+} $rest]
+            set r [lindex $cols 0]
+            set t [lindex $cols 8]
+            if {![string is wideinteger -strict $r] || ![string is wideinteger -strict $t]} continue
+            set rx [expr {$rx + $r}]
+            set tx [expr {$tx + $t}]
         }
         set res ""
         # A rate needs a previous reading, so the first call only stores the counters.

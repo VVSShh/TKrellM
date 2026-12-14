@@ -83,6 +83,46 @@ proc run {} {
     check "memory text present right after a rebuild" {[dict get $tkrellm::tx(.f_mem.mem,t) text] ne ""}
     check "...and it is the same text" {[string range [dict get $tkrellm::tx(.f_mem.mem,t) text] 0 3] eq [string range $before 0 3]}
     check "chart history survived the rebuild" {[llength $tkrellm::hist(.f_cpu.cpu)] > 3}
+
+    # ---- shared wire codec: round-trip on ASCII fast path and awkward/unicode strings
+    set codecSrc [tkrellm::readfile $::root/lib/codec.tcl]
+    check "lib/codec.tcl is pure ASCII" {$codecSrc ne "" && ![regexp {[^\x00-\x7f]} $codecSrc]}
+    set samples [list "" "plain ascii 123" "back\\slash" "line1\nline2\r\ttab" \
+        "\x00\x01\x1f\x7f" {literal \u00e9 \n \\ $var [cmd] {braces} "q"} \
+        "h\u00e9llo \u03a3 \u2026 \u4e2d\u6587"]
+    set codecOk 1
+    foreach s $samples {
+        set e1 [tkrellm::codec::esc $s]
+        set e2 [tkrellm::conn::esc $s]
+        if {$e1 ne $e2 || ![regexp {^[\x20-\x7e]*$} $e1] || [tkrellm::codec::unesc $e1] ne $s} {
+            set codecOk 0
+            puts "   codec mismatch for [list $s] -> [list $e1]"
+        }
+    }
+    check "shared codec round-trips ASCII, control, escape and Unicode strings" {$codecOk}
+
+    # ---- hiding and re-showing sys resets its sensor throttle so fresh values appear immediately
+    set sysdir /tmp/tk3_sysfs[pid]
+    file mkdir $sysdir/class/thermal/thermal_zone0
+    set fh [open $sysdir/class/thermal/thermal_zone0/temp w]; puts $fh 42000; close $fh
+    tkrellm::pset sys sysfs $sysdir
+    set tkrellm::show(sys) 0; tkrellm::togglePanel sys
+    settle 300
+    set tkrellm::show(sys) 1; tkrellm::togglePanel sys
+    check "sys reads fake sensor immediately after re-show (42 C)" {
+        [waitfor {[info exists tkrellm::lastData(sys)] && [dict exists $tkrellm::lastData(sys) temp] &&
+                  [dict get $tkrellm::lastData(sys) temp] == 42.0} 4000]
+    } [expr {[info exists tkrellm::lastData(sys)] ? $tkrellm::lastData(sys) : "missing"}]
+    set fh [open $sysdir/class/thermal/thermal_zone0/temp w]; puts $fh 67000; close $fh
+    set tkrellm::show(sys) 0; tkrellm::togglePanel sys
+    settle 300
+    set tkrellm::show(sys) 1; tkrellm::togglePanel sys
+    check "sys refreshes sensor immediately on second hide/show without waiting 10 s (67 C)" {
+        [waitfor {[dict exists $tkrellm::lastData(sys) temp] &&
+                  [dict get $tkrellm::lastData(sys) temp] == 67.0} 4000]
+    } $tkrellm::lastData(sys)
+    file delete -force $sysdir
+
     check "no warnings" {[llength $::warnings] == 0} $::warnings
     finish
 }

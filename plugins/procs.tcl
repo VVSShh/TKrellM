@@ -28,9 +28,9 @@ namespace eval ::tkrellm::p::procs {
         set d [dict create]
         # "processes N" in /proc/stat is the number of tasks (processes and
         # threads) created since boot. The change per second is the fork rate.
-        if {[regexp {\nprocesses (\d+)} [slurp /proc/stat] -> n]} {
+        if {[regexp {(?:^|\n)processes (\d+)} [slurp /proc/stat] -> n]} {
             if {$prevForks ne "" && $dt > 0} {
-                dict set d forks [format %.2f [expr {($n - $prevForks) / $dt}]]
+                dict set d forks [format %.2f [expr {max(0, $n - $prevForks) / $dt}]]
             }
             set prevForks $n
         }

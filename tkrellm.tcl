@@ -78,6 +78,16 @@ namespace eval tkrellm {
     # then by the command line. col holds the colors of the active theme.
     variable cfg;   array set cfg [array get defaults]
     variable col;   array set col {}
+    variable rgbCache; array set rgbCache {}
+    # Valid ranges for numeric settings: {min max cast cli-flag}. Shared by loadConfig
+    # and applyOverrides so file and command-line validation never drift apart.
+    variable numSpec {
+        interval {100 60000 int --interval}
+        width    {120 3000  int --width}
+        scale    {0.5 4     double --scale}
+        fontsize {5   32    int --font}
+        histlen  {10  20000 int --histlen}
+    }
     # Registries.
     #   themes    theme name -> color dict
     #   reg       plugin name -> spec dict (title order build show facts collect every default)
@@ -131,15 +141,17 @@ namespace eval tkrellm {
     # A plugin's show command that fails is reported once, not on every update.
     variable errSeen; array set errSeen {}
     # Scheduler and plumbing.
-    #   saveId   pending debounced save     nosave  1 with --no-config
-    #   cfgfile  settings file path         extraDirs / extraThemeDirs  --plugin-dir / --theme-dir
-    #   pxf      real pixels per design pixel, see px
+    #   saveId     pending debounced save     nosave  1 with --no-config
+    #   cfgfile    settings file path         extraDirs / extraThemeDirs  --plugin-dir / --theme-dir
+    #   pxf        real pixels per design pixel, see px
+    #   rebuilding 1 while buildPanel replays lastData (prevents duplicating chart samples)
     variable saveId ""
     variable nosave 0
     variable cfgfile ""
     variable extraDirs {}
     variable extraThemeDirs {}
     variable pxf 1.0
+    variable rebuilding 0
     # Last value returned by nowms, to keep it non-decreasing across clock steps.
     variable monoLast 0
     # Runtime diagnostics: the last warning shown in the status strip, its auto-hide
@@ -147,6 +159,9 @@ namespace eval tkrellm {
     variable notice ""
     variable noticeId ""
     variable pendingNotices {}
+    # Cached window title and status strip state to skip redundant Tk/X11 updates.
+    variable lastTitle ""
+    variable lastStatus {}
 }
 
 # ======================================================== small utilities
@@ -253,11 +268,12 @@ proc tkrellm::fmtRate {b} { return "[fmtBytes $b]/s" }
 # power of ten, with 10% headroom, and never below floor. A tidy limit keeps the
 # vertical scale from jittering as the data changes.
 proc tkrellm::niceMax {v floor} {
-    set v [expr {max($v * 1.1, double($floor))}]
+    set v [expr {max($v * 1.1, double($floor), 1.0)}]
     set mag [expr {pow(10, floor(log10($v)))}]
     foreach m {1 2 5 10} {
         if {$m * $mag >= $v} { return [expr {$m * $mag}] }
     }
+    return [expr {10.0 * $mag}]
 }
 
 # ============================================================== metrics
@@ -313,7 +329,7 @@ proc tkrellm::makeFonts {} {
 # files.
 proc tkrellm::deftheme {name colors} {
     variable themes; variable midnightBase
-    regsub -all -line {^[ \t]*#[ \t][^\n]*$} $colors {} colors     ;# "# comment" lines
+    regsub -all -line {^[ \t]*#(?:$|[ \t][^\n]*)$} $colors {} colors ;# "# comment" lines
     if {[llength $colors] % 2} {
         error "theme \"$name\": odd number of elements (a key without a color?)"
     }
@@ -327,7 +343,8 @@ proc tkrellm::deftheme {name colors} {
 # some keys still has a complete palette.
 proc tkrellm::applyTheme {} {
     variable themes; variable cfg; variable col; variable colKeys
-    variable midnightBase; variable themeWarned
+    variable midnightBase; variable themeWarned; variable rgbCache
+    array unset rgbCache
     if {![dict exists $themes $cfg(theme)]} {
         warn "unknown theme '$cfg(theme)', using Midnight"
         set cfg(theme) Midnight
@@ -371,13 +388,23 @@ proc tkrellm::color {k} {
     return $k
 }
 
+# rgb c - cached 16-bit {r g b} tuple for a theme key or Tk color. Cleared on applyTheme.
+proc tkrellm::rgb {c} {
+    variable rgbCache
+    if {[info exists rgbCache($c)]} { return $rgbCache($c) }
+    set val [winfo rgb . [color $c]]
+    if {[array size rgbCache] >= 256} { array unset rgbCache }
+    set rgbCache($c) $val
+    return $val
+}
+
 # blend c1 c2 t - the color a fraction t (0..1) of the way from c1 to c2. Takes
 # theme keys or literal colors. winfo rgb returns 16-bit channels; dividing by
 # 257 gives 8-bit ones.
 proc tkrellm::blend {c1 c2 t} {
     set t [expr {min(1.0, max(0.0, $t))}]
-    lassign [winfo rgb . [color $c1]] r1 g1 b1
-    lassign [winfo rgb . [color $c2]] r2 g2 b2
+    lassign [rgb $c1] r1 g1 b1
+    lassign [rgb $c2] r2 g2 b2
     return [format #%02x%02x%02x \
         [expr {int(($r1 + ($r2 - $r1) * $t) / 257)}] \
         [expr {int(($g1 + ($g2 - $g1) * $t) / 257)}] \
@@ -420,13 +447,24 @@ proc tkrellm::settext {c tag text args} {
     # Already created: update only what changed.
     if {[info exists tx($k)]} {
         set st $tx($k)
-        set clr [expr {[dict exists $args -color] ? [dict get $args -color]
-                                                   : [dict get $st color]}]
-        if {$text eq [dict get $st text] && $clr eq [dict get $st color]} return
-        $c itemconfigure s_$tag -text $text
-        $c itemconfigure m_$tag -text $text -fill [color $clr]
-        dict set tx($k) text $text
-        dict set tx($k) color $clr
+        set oldText [dict get $st text]
+        set oldClr  [dict get $st color]
+        set clr [expr {[llength $args] && [dict exists $args -color]
+                       ? [dict get $args -color] : $oldClr}]
+        if {$text eq $oldText && $clr eq $oldClr} return
+        if {$text ne $oldText} {
+            if {$col(shadow) ne ""} { $c itemconfigure s_$tag -text $text }
+            if {$clr ne $oldClr} {
+                $c itemconfigure m_$tag -text $text -fill [color $clr]
+            } else {
+                $c itemconfigure m_$tag -text $text
+            }
+            dict set tx($k) text $text
+            dict set tx($k) color $clr
+        } else {
+            $c itemconfigure m_$tag -fill [color $clr]
+            dict set tx($k) color $clr
+        }
         return
     }
     # First use: create the items. The options are read from this call only.
@@ -489,8 +527,9 @@ proc tkrellm::raiseText {c} {
 # than before).
 proc tkrellm::deltext {c tag} {
     variable tx; variable txtags
+    if {![info exists tx($c,$tag)]} return
     $c delete s_$tag m_$tag
-    unset -nocomplain tx($c,$tag)
+    unset tx($c,$tag)
     if {[info exists txtags($c)]} {
         set i [lsearch -exact $txtags($c) $tag]
         if {$i >= 0} { set txtags($c) [lreplace $txtags($c) $i $i] }
@@ -515,8 +554,9 @@ proc tkrellm::forget {c} {
 # pack options (default -fill x). Returns path.
 proc tkrellm::newCanvas {path height args} {
     variable cfg
-    set o [dict merge [dict create -bg panel -pack {-fill x}] $args]
-    canvas $path -width [px $cfg(width)] -height $height -bg [color [dict get $o -bg]] \
+    set o [dict merge [dict create -bg panel -pack {-fill x} -wpad 0] $args]
+    set w [expr {max(20, [px $cfg(width)] - [dict get $o -wpad])}]
+    canvas $path -width $w -height $height -bg [color [dict get $o -bg]] \
         -highlightthickness 0 -bd 0
     pack $path {*}[dict get $o -pack]
     bind $path <Configure> {+tkrellm::replaceAll %W}
@@ -562,13 +602,16 @@ proc tkrellm::rows {c list} {
 proc tkrellm::newMeter {path} {
     variable mt
     set h [expr {max([px 16], [lineh] + [px 6])}]
-    set c [newCanvas $path $h -bg bg -pack [list -fill x -padx [px 2] -pady 1]]
+    set p2 [px 2]
+    set c [newCanvas $path $h -bg bg -wpad [expr {2 * $p2}] -pack [list -fill x -padx $p2 -pady 1]]
     set mt($c,segs) {}
+    set mt($c,dirty) 1
     set mt($c,w) 0
     set mt($c,h) 0
     for {set i 0} {$i < 4} {incr i} {
         set mt($c,seg$i) [$c create rectangle 0 0 0 0 -outline "" -state hidden]
         set mt($c,fill$i) ""
+        set mt($c,vis$i) 0
     }
     settext $c t "" -x [px 4] -y mid -anchor w -color text
     bind $c <Configure> {+tkrellm::drawMeter %W}
@@ -582,9 +625,12 @@ proc tkrellm::newMeter {path} {
 # part of the full width (0..1). text is the label.
 proc tkrellm::setMeter {c segs text} {
     variable mt
-    set mt($c,segs) $segs
     settext $c t $text
-    drawMeter $c
+    if {$segs ne $mt($c,segs)} {
+        set mt($c,segs) $segs
+        set mt($c,dirty) 1
+        drawMeter $c
+    }
 }
 
 # Position the segments for the current width and draw the LED stripes. Skipped
@@ -596,9 +642,11 @@ proc tkrellm::drawMeter {c} {
     set w [winfo width $c]
     set h [winfo height $c]
     if {$w < 20} return
+    set resized [expr {$mt($c,w) != $w || $mt($c,h) != $h}]
+    if {!$resized && !$mt($c,dirty)} return
     # Only when the size changed: rebuild the vertical stripes that give the bar its
     # segmented look.
-    if {$mt($c,w) != $w || $mt($c,h) != $h} {
+    if {$resized} {
         set mt($c,w) $w
         set mt($c,h) $h
         $c delete led                                   ;# LED-style segmentation
@@ -622,14 +670,24 @@ proc tkrellm::drawMeter {c} {
                 $c itemconfigure $item -fill [color $clr]
                 set mt($c,fill$i) $clr
             }
-            $c itemconfigure $item -state normal
-        } else {
+            if {!$mt($c,vis$i)} {
+                $c itemconfigure $item -state normal
+                set mt($c,vis$i) 1
+            }
+        } elseif {$mt($c,vis$i)} {
             $c itemconfigure $item -state hidden
+            set mt($c,vis$i) 0
         }
         set x $x2
         incr i
     }
-    for {} {$i < 4} {incr i} { $c itemconfigure $mt($c,seg$i) -state hidden }
+    for {} {$i < 4} {incr i} {
+        if {$mt($c,vis$i)} {
+            $c itemconfigure $mt($c,seg$i) -state hidden
+            set mt($c,vis$i) 0
+        }
+    }
+    set mt($c,dirty) 0
 }
 
 # ======================================================== chart widget
@@ -684,6 +742,15 @@ proc tkrellm::chart::barColor {key} {
 #   -maxfmt   command prefix that turns the scale maximum into text, shown at the bottom
 #             right (only with -auto), e.g. ::tkrellm::fmtRate
 # The option -stacked of earlier versions is still accepted and ignored: bars are always stacked.
+# Sum of numeric values in one sample row, cached per sample for fast -auto scaling.
+proc tkrellm::chart::rowTotal {row} {
+    set v 0.0
+    foreach x $row {
+        if {[string is double -strict $x]} { set v [expr {$v + $x}] }
+    }
+    return $v
+}
+
 proc tkrellm::chart::create {c args} {
     variable ch; variable counter
     set o [dict merge [dict create -title "" -series {user} -stacked 1 -auto 0 \
@@ -695,6 +762,15 @@ proc tkrellm::chart::create {c args} {
     set colors [lmap k [dict get $o -series] { barColor $k }]
     tkrellm::newCanvas $c $h
     set ch($c,opts) $o
+    set ch($c,auto)   [dict get $o -auto]
+    set ch($c,title)  [dict get $o -title]
+    set ch($c,max)    [dict get $o -max]
+    set ch($c,floor)  [dict get $o -floor]
+    set ch($c,maxfmt) [dict get $o -maxfmt]
+    set ch($c,step)   [tkrellm::px 1]
+    set ch($c,p3)     [tkrellm::px 3]
+    set ch($c,p4)     [tkrellm::px 4]
+    set ch($c,lh)     [tkrellm::lineh]
     set ch($c,colors) $colors
     set ch($c,bg) [tkrellm::color panel]
     set ch($c,grid) [tkrellm::color grid]
@@ -706,6 +782,7 @@ proc tkrellm::chart::create {c args} {
     set ch($c,bgcol) {}
     set ch($c,curmax) 0
     if {![info exists ::tkrellm::hist($c)]} { set ::tkrellm::hist($c) {} }
+    set ch($c,tots) [expr {$ch($c,auto) ? [lmap r $::tkrellm::hist($c) { rowTotal $r }] : {}}]
     set ch($c,count) [llength $::tkrellm::hist($c)]
     set ch($c,shown) -1                         ;# nothing painted yet: the first draw is a full one
     set ch($c,img) tkrellm.chart[incr counter]
@@ -732,15 +809,23 @@ proc tkrellm::chart::configure {c args} {
 }
 
 # chart::push path values - append one sample (one number per series), trim the history to
-# histlen samples, and redraw.
+# histlen samples, and redraw. During a panel rebuild (replaying lastData), skip appending
+# so existing history is not duplicated.
 proc tkrellm::chart::push {c values} {
     variable ch
-    lappend ::tkrellm::hist($c) $values
-    set max $::tkrellm::cfg(histlen)
-    if {[llength $::tkrellm::hist($c)] > $max} {
-        set ::tkrellm::hist($c) [lrange $::tkrellm::hist($c) end-[expr {$max - 1}] end]
+    if {!$::tkrellm::rebuilding} {
+        lappend ::tkrellm::hist($c) $values
+        set max $::tkrellm::cfg(histlen)
+        set trim [expr {[llength $::tkrellm::hist($c)] > $max}]
+        if {$trim} {
+            set ::tkrellm::hist($c) [lrange $::tkrellm::hist($c) end-[expr {$max - 1}] end]
+        }
+        if {[info exists ch($c,auto)] && $ch($c,auto)} {
+            lappend ch($c,tots) [rowTotal $values]
+            if {$trim} { set ch($c,tots) [lrange $ch($c,tots) end-[expr {$max - 1}] end] }
+        }
+        if {[info exists ch($c,count)]} { incr ch($c,count) }
     }
-    if {[info exists ch($c,count)]} { incr ch($c,count) }
     draw $c
 }
 
@@ -820,32 +905,31 @@ proc tkrellm::chart::draw {c} {
     set w [winfo width $c]
     set h [winfo height $c]
     if {$w < 20 || $h < 8} return
-    set o $ch($c,opts)
-    set img $ch($c,img)
-    set step [tkrellm::px 1]
+    set img  $ch($c,img)
+    set step $ch($c,step)
 
     # The samples that fit: one bar per step pixels, the newest at the right edge.
     set n [expr {$w / $step}]
-    set data $::tkrellm::hist($c)
-    set len [llength $data]
-    if {$len > $n} {
-        set data [lrange $data end-[expr {$n - 1}] end]
-        set len $n
-    }
+    set hlen [llength $::tkrellm::hist($c)]
+    set len [expr {$hlen > $n ? $n : $hlen}]
 
     # Vertical scale: fixed (-max), or with -auto the largest bar in view rounded up to a
-    # tidy number.
-    set max [dict get $o -max]
-    if {[dict get $o -auto]} {
-        set mx 0.0
-        foreach row $data {
-            set v 0.0
-            foreach x $row {
-                if {[string is double -strict $x]} { set v [expr {$v + $x}] }
-            }
-            if {$v > $mx} { set mx $v }
+    # tidy number. Cached row totals let tcl::mathfunc::max scan visible samples in C.
+    set max $ch($c,max)
+    if {$ch($c,auto)} {
+        if {[llength $ch($c,tots)] != $hlen} {
+            set ch($c,tots) [lmap r $::tkrellm::hist($c) { rowTotal $r }]
         }
-        set max [tkrellm::niceMax $mx [dict get $o -floor]]
+        if {$len > 0} {
+            if {$hlen > $n} {
+                set mx [::tcl::mathfunc::max 0.0 {*}[lrange $ch($c,tots) end-[expr {$n - 1}] end]]
+            } else {
+                set mx [::tcl::mathfunc::max 0.0 {*}$ch($c,tots)]
+            }
+        } else {
+            set mx 0.0
+        }
+        set max [tkrellm::niceMax $mx $ch($c,floor)]
     }
     if {![string is double -strict $max] || $max <= 0} { set max 1 }
 
@@ -856,9 +940,12 @@ proc tkrellm::chart::draw {c} {
         set ch($c,h) $h
         set ch($c,bgcol) [bgColumn $c $h]
     }
-    if {$resized || $max != $ch($c,curmax) || $ch($c,count) - $ch($c,shown) != 1 || $len < 1} {
-        # Full repaint: background, then every bar.
+    set prevMax $ch($c,curmax)
+    if {$resized || $max != $prevMax || $ch($c,count) - $ch($c,shown) != 1 || $len < 1} {
+        # Full repaint: background, then every visible bar.
         $img put $ch($c,bgcol) -to 0 0 $w $h
+        set data [expr {$hlen > $n ? [lrange $::tkrellm::hist($c) end-[expr {$n - 1}] end]
+                                   : $::tkrellm::hist($c)}]
         set x [expr {$w - $len * $step}]
         foreach row $data {
             paintBar $c $row $x $h $step $max
@@ -870,16 +957,18 @@ proc tkrellm::chart::draw {c} {
         set x [expr {$w - $step}]
         $img copy $img -from $step 0 $w $h -to 0 0
         $img put $ch($c,bgcol) -to $x 0 $w $h
-        paintBar $c [lindex $data end] $x $h $step $max
+        paintBar $c [lindex $::tkrellm::hist($c) end] $x $h $step $max
     }
     set ch($c,shown) $ch($c,count)
     set ch($c,curmax) $max
 
     # Text overlays (only touched when they change).
-    set p4 [tkrellm::px 4]
-    set p3 [tkrellm::px 3]
-    set lh [tkrellm::lineh]
-    tkrellm::settext $c title [dict get $o -title] -anchor nw -x $p4 -y $p3 -color dim
+    set p4 $ch($c,p4)
+    set p3 $ch($c,p3)
+    set lh $ch($c,lh)
+    if {![info exists ::tkrellm::tx($c,title)]} {
+        tkrellm::settext $c title $ch($c,title) -anchor nw -x $p4 -y $p3 -color dim
+    }
     set i 0
     foreach l $ch($c,labels) {
         lassign $l txt clr
@@ -894,10 +983,12 @@ proc tkrellm::chart::draw {c} {
     } else {
         tkrellm::deltext $c foot
     }
-    set fmt [dict get $o -maxfmt]
-    if {[dict get $o -auto] && $fmt ne ""} {
-        tkrellm::settext $c max [{*}$fmt $max] -halign right -x $p4 -y -$p3 -anchor se \
-            -color dim
+    set fmt $ch($c,maxfmt)
+    if {$ch($c,auto) && $fmt ne ""} {
+        if {$max != $prevMax || ![info exists ::tkrellm::tx($c,max)]} {
+            tkrellm::settext $c max [{*}$fmt $max] -halign right -x $p4 -y -$p3 -anchor se \
+                -color dim
+        }
     } else {
         tkrellm::deltext $c max
     }
@@ -957,8 +1048,18 @@ proc tkrellm::register {name args} {
             -show    { dict set s show $v }
             -facts   { dict set s facts $v }
             -collect { dict set s collect $v }
-            -every   { dict set s every $v }
-            -default { dict set s default $v }
+            -every   {
+                if {![string is double -strict $v] || $v < 0} {
+                    error "register $name: -every must be a non-negative number"
+                }
+                dict set s every $v
+            }
+            -default {
+                if {$v ne "auto" && ![string is boolean -strict $v]} {
+                    error "register $name: -default must be 0, 1 or auto"
+                }
+                dict set s default [expr {$v eq "auto" ? "auto" : ($v ? 1 : 0)}]
+            }
             -sample  {
                 error "plugin $name uses -sample, which was removed in tkrellm 3.0: split it\
                        into -collect (runs on the monitored machine) and -show (draws); see\
@@ -973,7 +1074,12 @@ proc tkrellm::register {name args} {
     set orderL {}
     # Initial visibility: the settings file wins, otherwise the plugin's -default. With
     # -default auto the monitored machine decides, once it has said hello.
-    if {![info exists show($name)]} {
+    set idx [lsearch -exact $autoPending $name]
+    if {[info exists show($name)]} {
+        if {[dict get $s default] ne "auto" && $idx >= 0} {
+            set autoPending [lreplace $autoPending $idx $idx]
+        }
+    } else {
         if {[dict exists $showCfg $name]} {
             set show($name) [dict get $showCfg $name]
         } elseif {[dict get $s default] eq "auto"} {
@@ -1078,10 +1184,11 @@ proc tkrellm::isnum {v lo hi} {
 # anything invalid keeps its default. This runs before the plugins register, so
 # saved visibility is first kept in showCfg and applied by register.
 proc tkrellm::loadConfig {file} {
-    variable cfg; variable showCfg; variable pcfg
+    variable cfg; variable showCfg; variable pcfg; variable numSpec
     if {![file readable $file]} return
     if {[catch {
         set fh [open $file r]
+        fconfigure $fh -encoding utf-8
         set d [read $fh]
         close $fh
         # Drop comment lines, then check that what is left is a valid key/value list
@@ -1093,17 +1200,16 @@ proc tkrellm::loadConfig {file} {
         return
     }
     dict for {k v} $d {
+        if {[dict exists $numSpec $k]} {
+            lassign [dict get $numSpec $k] lo hi cast
+            if {[isnum $v $lo $hi]} {
+                set cfg($k) [expr {$cast eq "double" ? double($v) : int($v)}]
+            } else {
+                warn "settings: ignoring $k '$v' ($lo..$hi)"
+            }
+            continue
+        }
         switch -- $k {
-            interval  { if {[isnum $v 100 60000]} { set cfg(interval) [expr {int($v)}] } \
-                        else { warn "settings: ignoring interval '$v' (100..60000)" } }
-            width     { if {[isnum $v 120 3000]}  { set cfg(width) [expr {int($v)}] } \
-                        else { warn "settings: ignoring width '$v' (120..3000)" } }
-            scale     { if {[isnum $v 0.5 4]}     { set cfg(scale) [expr {double($v)}] } \
-                        else { warn "settings: ignoring scale '$v' (0.5..4)" } }
-            fontsize  { if {[isnum $v 5 32]}      { set cfg(fontsize) [expr {int($v)}] } \
-                        else { warn "settings: ignoring fontsize '$v' (5..32)" } }
-            histlen   { if {[isnum $v 10 20000]}   { set cfg(histlen) [expr {int($v)}] } \
-                        else { warn "settings: ignoring histlen '$v' (10..20000)" } }
             theme     { set cfg(theme) $v }
             host      { if {$v eq "" || [regexp {^[^\s-]\S*$} $v]} { set cfg(host) $v } \
                         else { warn "settings: ignoring invalid host '[list $v]'" } }
@@ -1149,12 +1255,20 @@ proc tkrellm::loadConfig {file} {
     }
 }
 
+# True if plugin name has -default auto and its visibility is still controlled by the
+# monitored machine's facts (not overridden by an explicit user choice).
+proc tkrellm::isAutoPanel {name} {
+    variable reg; variable show; variable autoPending; variable autoSet
+    if {![dict exists $reg $name] || [dict get $reg $name default] ne "auto"} { return 0 }
+    if {$name in $autoPending} { return 1 }
+    return [expr {[info exists autoSet($name)] && $show($name) eq $autoSet($name)}]
+}
+
 # Write all settings to the rc file, atomically (temp file, then rename), and
 # record the current window position and width first. Does nothing with
 # --no-config.
 proc tkrellm::saveConfig {} {
     variable cfg; variable show; variable pcfg; variable nosave; variable cfgfile
-    variable reg; variable autoPending; variable autoSet
     variable saveId
     after cancel $saveId
     if {$nosave || $cfgfile eq ""} return
@@ -1169,17 +1283,26 @@ proc tkrellm::saveConfig {} {
     # does not depend on the Scale setting.
     set base ""
     foreach n [panelOrder] {
-        if {[winfo exists .f_$n]} {
+        if {[winfo exists .f_$n] && [winfo ismapped .f_$n]} {
             set real [expr {[winfo width .f_$n] - 2}]   ;# minus frame highlight
             if {$real > 0} {
-                set base [expr {int($real / (double([px 100]) / 100) + 0.5)}]
+                if {$real == [px $cfg(width)]} {
+                    set base $cfg(width)
+                } else {
+                    set base [expr {int($real / (double([px 100]) / 100) + 0.5)}]
+                }
             }
             break
         }
     }
     if {$base eq ""} {
         set overhead [expr {[winfo reqwidth .] - [px $cfg(width)]}]
-        set base [expr {int(([winfo width .] - $overhead) / (double([px 100]) / 100) + 0.5)}]
+        set real [expr {[winfo width .] - $overhead}]
+        if {$real == [px $cfg(width)]} {
+            set base $cfg(width)
+        } else {
+            set base [expr {int($real / (double([px 100]) / 100) + 0.5)}]
+        }
     }
     if {$base >= 120 && $base <= 3000} { set cfg(width) $base }
 
@@ -1193,10 +1316,7 @@ proc tkrellm::saveConfig {} {
     # the value is not a decision yet either.
     set shown [dict create]
     foreach n [array names show] {
-        if {[dict exists $reg $n] && [dict get $reg $n default] eq "auto"} {
-            if {$n in $autoPending} continue
-            if {[info exists autoSet($n)] && $show($n) eq $autoSet($n)} continue
-        }
+        if {[isAutoPanel $n]} continue
         dict set shown $n $show($n)
     }
     lappend lines [list show $shown]
@@ -1204,13 +1324,20 @@ proc tkrellm::saveConfig {} {
     # Atomic write: a crash or a full disk can never leave a half-written settings
     # file behind.
     set tmp $cfgfile.tmp[pid]
+    set fh ""
     if {[catch {
         file mkdir [file dirname $cfgfile]
         set fh [open $tmp w]
+        fconfigure $fh -encoding utf-8
         puts $fh [join $lines \n]
         close $fh
+        set fh ""
         file rename -force $tmp $cfgfile
-    } err]} { warn "cannot save settings: $err" }
+    } err]} {
+        if {$fh ne ""} { catch { close $fh } }
+        catch { file delete -force $tmp }
+        warn "cannot save settings: $err"
+    }
 }
 
 # Schedule a save in 1.5 s. Further changes within that time restart the timer
@@ -1261,6 +1388,7 @@ proc tkrellm::resetDefaults {} {
 # once, so it is never blank.
 proc tkrellm::buildPanel {name} {
     variable reg; variable col; variable built; variable facts; variable lastData
+    variable cfg; variable rebuilding
     set f .f_$name
     frame $f -bg $col(panel) -bd 0 -highlightthickness 1 \
         -highlightbackground $col(border) -highlightcolor $col(border)
@@ -1268,11 +1396,17 @@ proc tkrellm::buildPanel {name} {
     if {[catch {{*}[dict get $reg $name build] $f $fa} err]} {
         warn "plugin $name: build failed: $err"
         label $f.err -text "$name: $err" -bg $col(panel) -fg $col(crit) \
-            -font tkrellm.small -wraplength [px 170] -justify left
+            -font tkrellm.small -wraplength [px [expr {max(120, $cfg(width) - 16)}]] -justify left
         pack $f.err -fill x
+        set built($name) 0
+        return
     }
     set built($name) 1
-    if {[info exists lastData($name)]} { onData $name $lastData($name) }
+    if {[info exists lastData($name)]} {
+        set rebuilding 1
+        catch { onData $name $lastData($name) }
+        set rebuilding 0
+    }
 }
 
 # Destroy every panel frame (which destroys the plugins' widgets) and forget which were
@@ -1331,12 +1465,16 @@ proc tkrellm::togglePanel {{name ""}} {
 # the status strip, and rebuild all panels. Chart history and the last data survive,
 # because they are stored outside the widgets.
 proc tkrellm::restyle {} {
-    variable col
+    variable col; variable cfg; variable lastStatus
     updateMetrics
     applyTheme
     makeFonts
     . configure -bg $col(bg)
-    catch { .status configure -bg $col(panel) -font tkrellm.small -wraplength [px 170] }
+    wm minsize . [px 120] 1
+    set lastStatus {}
+    catch { .status configure -bg $col(panel) -font tkrellm.small \
+        -wraplength [px [expr {max(120, $cfg(width) - 16)}]] }
+    connChanged
     destroyPanels
     relayout
     reschedule
@@ -1365,6 +1503,10 @@ proc tkrellm::reloadPlugins {} {
     loadPlugins
     applyTheme
     . configure -bg [color bg]
+    variable lastStatus
+    set lastStatus {}
+    catch { .status configure -bg [color panel] }
+    connChanged
     buildMenu
     conn::start
 }
@@ -1410,10 +1552,8 @@ proc tkrellm::onHello {info} {
     dict for {n p} [dict get $info plugins] { dict set facts $n [dict get $p facts] }
     # Keep following the facts for automatic panels (the machine may have changed, or
     # ZFS may have appeared); an explicit user choice is never touched.
-    dict for {n s} $reg {
-        if {[dict get $s default] ne "auto"} continue
-        if {$n in $autoPending} continue
-        if {[info exists autoSet($n)] && $show($n) eq $autoSet($n)} { lappend autoPending $n }
+    foreach n [dict keys $reg] {
+        if {[isAutoPanel $n] && $n ni $autoPending} { lappend autoPending $n }
     }
     resolveAuto
     if {$old ne $facts} { destroyPanels }
@@ -1429,7 +1569,7 @@ proc tkrellm::onHello {info} {
 proc tkrellm::onData {name data} {
     variable lastData; variable built; variable reg; variable errSeen
     set lastData($name) $data
-    if {![info exists built($name)] || ![dict exists $reg $name]} return
+    if {![info exists built($name)] || !$built($name) || ![dict exists $reg $name]} return
     set cmd [dict get $reg $name show]
     if {$cmd eq ""} return
     if {[catch {{*}$cmd $data} err] && ![info exists errSeen($name)]} {
@@ -1443,20 +1583,32 @@ proc tkrellm::agentLog {level text} { warn "agent $level: $text" }
 
 # The window title names the machine being watched.
 proc tkrellm::updateTitle {} {
-    variable cfg
-    wm title . [expr {$cfg(host) eq "" ? "tkrellm" : "tkrellm - $cfg(host)"}]
+    variable cfg; variable lastTitle
+    set t [expr {$cfg(host) eq "" ? "tkrellm" : "tkrellm - $cfg(host)"}]
+    if {$t ne $lastTitle} {
+        set lastTitle $t
+        wm title . $t
+    }
 }
 
 # Show or hide the status strip at the top of the window: it carries the connection state
 # (connecting, disconnected and why, retry countdown) and is hidden while all is well.
 proc tkrellm::showStatus {text} {
+    variable lastStatus
     if {![winfo exists .status]} return
     if {$text eq ""} {
-        if {[lsearch [pack slaves .] .status] >= 0} { pack forget .status; wm geometry . {} }
+        if {$lastStatus ne ""} {
+            set lastStatus {}
+            if {[lsearch [pack slaves .] .status] >= 0} { pack forget .status; wm geometry . {} }
+        }
         return
     }
-    .status configure -text $text \
-        -fg [color [expr {$::tkrellm::conn::state eq "lost" ? "crit" : "warn"}]]
+    set fg [color [expr {$::tkrellm::conn::state eq "lost" ? "crit" : "warn"}]]
+    set key [list $text $fg]
+    if {$key ne $lastStatus} {
+        set lastStatus $key
+        .status configure -text $text -fg $fg
+    }
     if {[lsearch [pack slaves .] .status] < 0} {
         set first [lindex [pack slaves .] 0]
         if {$first eq ""} {
@@ -1489,9 +1641,7 @@ proc tkrellm::switchHost {} {
     # A -default auto panel that the user did not switch by hand is decided again for the
     # new machine. (An explicit choice keeps its value on every machine.)
     foreach n [dict keys $reg] {
-        if {[dict get $reg $n default] ne "auto"} continue
-        if {$n in $autoPending} continue
-        if {[info exists autoSet($n)] && $show($n) eq $autoSet($n)} {
+        if {[isAutoPanel $n] && $n ni $autoPending} {
             unset autoSet($n)
             set show($n) 0
             lappend autoPending $n
@@ -1668,7 +1818,7 @@ proc tkrellm::buildUI {} {
     # The connection status strip; packed above the panels only while it has something to
     # say (see showStatus).
     label .status -bg $col(panel) -fg $col(warn) -font tkrellm.small -justify left \
-        -anchor w -padx 6 -pady 3 -wraplength [px 170]
+        -anchor w -padx 6 -pady 3 -wraplength [px [expr {max(120, $::tkrellm::cfg(width) - 16)}]]
     bind . <Configure> {if {"%W" eq "."} tkrellm::saveSoon}
     bind all <Button-3> {tkrellm::popup %X %Y}
     if {[tk windowingsystem] eq "aqua"} {
@@ -1769,20 +1919,17 @@ proc tkrellm::parseArgs {argv} {
 # Apply the command-line overrides on top of the loaded settings, with the same
 # range checks as the settings file.
 proc tkrellm::applyOverrides {ov} {
-    variable cfg
+    variable cfg; variable numSpec
     dict for {k v} $ov {
-        switch -- $k {
-            interval { if {[isnum $v 100 60000]} { set cfg(interval) [expr {int($v)}] } \
-                       else { error "invalid --interval '$v' (100..60000)" } }
-            width    { if {[isnum $v 120 3000]}  { set cfg(width) [expr {int($v)}] } \
-                       else { error "invalid --width '$v' (120..3000)" } }
-            scale    { if {[isnum $v 0.5 4]}     { set cfg(scale) [expr {double($v)}] } \
-                       else { error "invalid --scale '$v' (0.5..4)" } }
-            fontsize { if {[isnum $v 5 32]}      { set cfg(fontsize) [expr {int($v)}] } \
-                       else { error "invalid --font '$v' (5..32)" } }
-            histlen  { if {[isnum $v 10 20000]}   { set cfg(histlen) [expr {int($v)}] } \
-                       else { error "invalid --histlen '$v' (10..20000)" } }
-            default  { set cfg($k) $v }
+        if {[dict exists $numSpec $k]} {
+            lassign [dict get $numSpec $k] lo hi cast flag
+            if {[isnum $v $lo $hi]} {
+                set cfg($k) [expr {$cast eq "double" ? double($v) : int($v)}]
+            } else {
+                error "invalid $flag '$v' ($lo..$hi)"
+            }
+        } else {
+            set cfg($k) $v
         }
     }
 }

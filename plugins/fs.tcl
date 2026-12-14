@@ -61,8 +61,7 @@ namespace eval ::tkrellm::p::fs {
     # frame   the panel's frame; the meters are created inside it on demand
     # mounts  mount points that currently have a meter (__init__ forces the first
     #         render to create them)
-    # data    last data received
-    variable frame "" mounts {__init__} data {}
+    variable frame "" mounts {__init__}
 
     proc build {f fa} {
         variable frame; variable mounts
@@ -71,9 +70,8 @@ namespace eval ::tkrellm::p::fs {
     }
 
     # Create the meters when the set of mounts changed, then update them in place.
-    proc show {data_} {
-        variable frame; variable mounts; variable data
-        set data $data_
+    proc show {data} {
+        variable frame; variable mounts
         if {$frame eq "" || ![winfo exists $frame]} return
         set rows [dict get $data rows]
         set stale [dict get $data stale]
@@ -96,7 +94,7 @@ namespace eval ::tkrellm::p::fs {
             # Bar color by fullness: normal, warm at 80%, red at 90%.
             set clr [expr {$pct >= 90 ? "crit" : ($pct >= 80 ? "warn" : "fs")}]
             set info [expr {$stale ? "stale" : "[fmtBytes $used]/[fmtBytes $size]"}]
-            setMeter $frame.m$i [list [list [expr {$pct / 100.0}] $clr]] \
+            setMeter $frame.m$i [list [list [expr {min(1.0, max(0.0, $pct / 100.0))}] $clr]] \
                 [format "%s  %d%%  %s" $mnt $pct $info]
             incr i
         }

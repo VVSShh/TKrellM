@@ -13,7 +13,9 @@ namespace eval ::tkrellm::p::mem {
         # reports kB).
         array set m {}
         foreach line [split [slurp /proc/meminfo] \n] {
-            if {[regexp {^(\w+):\s+(\d+)} $line -> k v]} { set m($k) [expr {$v * 1024}] }
+            if {[regexp {^(MemTotal|MemFree|MemAvailable|Buffers|Cached|SReclaimable|SwapTotal|SwapFree):\s+(\d+)} $line -> k v]} {
+                set m($k) [expr {$v * 1024}]
+            }
         }
         # Make sure every field used below exists; some are missing on very old kernels.
         foreach k {MemTotal MemFree Buffers Cached SReclaimable SwapTotal SwapFree} {
@@ -34,8 +36,10 @@ namespace eval ::tkrellm::p::mem {
         }
         if {$used < 0} { set used 0 }
         if {$used > $total} { set used $total }
+        set sused [expr {max(0, $m(SwapTotal) - $m(SwapFree))}]
+        if {$sused > $m(SwapTotal)} { set sused $m(SwapTotal) }
         return [dict create total $total used $used cache $cache \
-            stotal $m(SwapTotal) sused [expr {$m(SwapTotal) - $m(SwapFree)}]]
+            stotal $m(SwapTotal) sused $sused]
     }
 
     # ============================ runs on the display ==========================
@@ -54,10 +58,11 @@ namespace eval ::tkrellm::p::mem {
         # Explicit dict get calls (never dict with): the keys of a received message must
         # not be able to overwrite this proc's variables.
         foreach k {total used cache stotal sused} { set $k [dict get $data $k] }
+        if {$total <= 0} return
         # Two segments: memory in use (strong color) and cache (dark). Used excludes
         # the cache, so the segments never overlap.
-        set fu [expr {double($used) / $total}]
-        set fc [expr {min(double($cache) / $total, 1.0 - $fu)}]
+        set fu [expr {min(1.0, max(0.0, double($used) / $total))}]
+        set fc [expr {max(0.0, min(double($cache) / $total, 1.0 - $fu))}]
         setMeter $mm [list [list $fu mem] [list $fc cache]] \
             [format "Mem  %s / %s  %.0f%%" [fmtBytes $used] [fmtBytes $total] [expr {$fu * 100}]]
         # No swap configured: show a plain note instead of an empty bar.

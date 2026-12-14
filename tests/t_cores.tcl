@@ -47,6 +47,8 @@ proc run {} {
     foreach item $tkrellm::p::cpu::coreItems { lassign [.f_cpu.cores coords $item] x1 y1 x2 y2; lappend h [expr {$y2 - $y1}] }
     check "bar heights increase with load" {[lindex $h 0] < [lindex $h 1] && [lindex $h 1] < [lindex $h 2] && [lindex $h 2] < [lindex $h 3]} $h
     check "bar colors follow the ok/warn/crit gradient" {[lindex $tkrellm::p::cpu::coreFill 0] ne [lindex $tkrellm::p::cpu::coreFill 3]}
+    set offlineErr [catch {tkrellm::p::cpu::show [dict create user 10 sys 5 io 0 busy 15 cores {20 50}]} msg]
+    check "fewer cores than built bars (offline core) does not fail" {!$offlineErr} $msg
     check "no warnings" {[llength $::warnings] == 0} $::warnings
     finish
 }

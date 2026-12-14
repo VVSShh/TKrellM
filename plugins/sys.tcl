@@ -18,19 +18,24 @@ namespace eval ::tkrellm::p::sys {
 
     # ====================== runs on the monitored machine ======================
 
-    # sensT  time of the last sensor refresh (they are read every 10 s)
-    # sensAt time of the last successful sensor result (0: never)
-    # sens   last known sensor values: a dict with temp and/or bat
-    variable sensT 0 sensAt 0 sens {}
+    # sensT     time of the last sensor refresh (they are read every 10 s)
+    # sensAt    time of the last successful sensor result (0: never)
+    # sens      last known sensor values: a dict with temp and/or bat
+    # lastBase  last uptime/load dict, so onSensors can emit fresh sensor data at once
+    variable sensT 0 sensAt 0 sens {} lastBase {}
 
     proc collect {dt} {
-        variable sensT; variable sensAt; variable sens
+        variable sensT; variable sensAt; variable sens; variable lastBase
         set d [dict create load [lrange [slurp /proc/loadavg] 0 2]]
         set up [lindex [slurp /proc/uptime] 0]
         if {$up ne ""} { dict set d uptime [expr {int($up)}] }
+        set lastBase $d
 
-        if {[clock seconds] - $sensT >= 10} {
-            set sensT [clock seconds]
+        set now [nowms]
+        # dt == 0 on first collect or after the panel was hidden (which cancelled any
+        # in-flight sensor job): refresh immediately instead of waiting out the 10 s timer.
+        if {$dt == 0 || !$sensT || $now - $sensT >= 10000} {
+            set sensT $now
             # Where sysfs is mounted; a setting so it can point at a test tree.
             set root [pget sys sysfs /sys]
             set files [concat [glob -nocomplain $root/class/thermal/thermal_zone*/temp] \
@@ -55,14 +60,14 @@ namespace eval ::tkrellm::p::sys {
         set out [dict merge $d $sens]
         # sysfs reads can fail or time out; keep the last known values for a while, but
         # say they are stale instead of pretending they are current forever.
-        if {[dict size $sens] && [clock seconds] - $sensAt > 35} { dict set out stale 1 }
+        if {[dict size $sens] && [nowms] - $sensAt > 35000} { dict set out stale 1 }
         return $out
     }
 
     # Called when the sensor read has finished. Every output line is a file path and
     # its first line, separated by a tab. A sensor that timed out has an empty value.
     proc onSensors {out} {
-        variable sens; variable sensAt
+        variable sens; variable sensAt; variable lastBase
         set tmax ""
         set cap ""
         set st ""
@@ -90,7 +95,8 @@ namespace eval ::tkrellm::p::sys {
         # stale flag above then tells the truth.
         if {[dict size $s] == 0 && [dict size $sens] > 0} return
         set sens $s
-        set sensAt [clock seconds]
+        set sensAt [nowms]
+        if {[dict size $lastBase]} { emit sys [dict merge $lastBase $sens] }
     }
 
     # ============================ runs on the display ==========================

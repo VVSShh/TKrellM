@@ -52,6 +52,24 @@ proc run {} {
     check "...and zfs appears again where the facts say it is available" {
         [waitfor {$tkrellm::show(zfs) == 1} 8000]
     }
+
+    # Hiding and re-showing zfs resets its 60 s statusT timer so zpool status runs immediately.
+    set zlog /tmp/tk3_zstat[pid].log
+    set zwrap /tmp/tk3_zpool[pid].sh
+    file delete -force $zlog $zwrap
+    set fh [open $zwrap w]
+    puts $fh "#!/bin/sh\necho \"\$1\" >> \"$zlog\"\nexec \"$::here/mock/zpool\" \"\$@\""
+    close $fh
+    file attributes $zwrap -permissions 0755
+    tkrellm::pset zfs zpool $zwrap
+    set tkrellm::show(zfs) 0; tkrellm::togglePanel zfs
+    settle 300
+    set tkrellm::show(zfs) 1; tkrellm::togglePanel zfs
+    check "re-showing zfs immediately runs zpool status (does not wait 60 s)" {
+        [waitfor {[file exists $zlog] && [string first "status" [tkrellm::readfile $zlog]] >= 0} 4000]
+    } [expr {[file exists $zlog] ? [tkrellm::readfile $zlog] : "no log"}]
+    file delete -force $zlog $zwrap
+
     check "no warnings" {[llength $::warnings] == 0} $::warnings
     finish
 }

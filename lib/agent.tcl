@@ -64,6 +64,8 @@ namespace eval ::agent {
     variable monoLast 0
     # setsid, if available, makes every background command its own process group.
     variable setsid ""
+    # 1 during tick, so data/beat lines are flushed together in a single write.
+    variable batching 0
 }
 
 proc ::agent::nowms {} {
@@ -74,34 +76,29 @@ proc ::agent::nowms {} {
 }
 
 # ------------------------------------------------------------------ codec
+# Wire escaping lives in lib/codec.tcl (streamed right before this file).
+interp alias {} ::agent::esc   {} ::tkrellm::codec::esc
+interp alias {} ::agent::unesc {} ::tkrellm::codec::unesc
 
-# esc string - make any string safe for one ASCII line.
-proc ::agent::esc {s} {
-    set s [string map [list \\ \\\\ \n \\n \r \\r] $s]
-    set map {}
-    foreach c [lsort -unique [regexp -all -inline {[^\x20-\x7e]} $s]] {
-        scan $c %c n
-        # \u takes four hex digits; characters above U+FFFF (Tcl 9 and later) need \U.
-        if {$n > 0xffff} {
-            lappend map $c [format {\U%08x} $n]
-        } else {
-            lappend map $c [format {\u%04x} $n]
-        }
-    }
-    return [string map $map $s]
-}
-
-# unesc string - the inverse of esc.
-proc ::agent::unesc {s} { return [subst -nocommands -novariables $s] }
-
-# send type args... - write one message to the display. A closed stdout means the display
-# is gone, so stop.
+# send type args... - write one message to the display. During a tick, lines stay in the
+# full-buffered stdout channel until flushOut sends the whole tick in one write / SSH packet.
+# A closed stdout means the display is gone, so stop.
 proc ::agent::send {args} {
-    if {[catch {puts stdout "@@tk3 [esc $args]"; flush stdout}]} { set ::agent::done 1 }
+    variable batching
+    if {[catch {puts stdout "@@tk3 [esc $args]"}]} { set ::agent::done 1; return }
+    if {!$batching} { flushOut }
 }
 
-# log level text - tell the display about a problem.
-proc ::agent::log {level text} { send log $level $text }
+proc ::agent::flushOut {} {
+    if {[catch {flush stdout}]} { set ::agent::done 1 }
+}
+
+# log level text - tell the display about a problem (always flushed immediately).
+proc ::agent::log {level text} {
+    if {[catch {puts stdout "@@tk3 [esc [list log $level $text]]"; flush stdout}]} {
+        set ::agent::done 1
+    }
+}
 
 # ------------------------------------------- commands available to plugins
 
@@ -117,7 +114,12 @@ proc ::tkrellm::register {name args} {
         switch -- $k {
             -collect { dict set s collect $v }
             -facts   { dict set s facts $v }
-            -every   { dict set s every $v }
+            -every   {
+                if {![string is double -strict $v] || $v < 0} {
+                    error "register $name: -every must be a non-negative number"
+                }
+                dict set s every $v
+            }
             -title - -order - -build - -show - -default { }
             -sample  { error "plugin $name: -sample was removed in tkrellm 3.0; use -collect and -show" }
             default  { error "register $name: unknown option $k" }
@@ -125,6 +127,9 @@ proc ::tkrellm::register {name args} {
     }
     dict set reg $name $s
 }
+
+# nowms - monotonic-enough millisecond clock for plugins on the agent.
+proc ::tkrellm::nowms {} { return [::agent::nowms] }
 
 # warn text - a problem worth showing to the user.
 proc ::tkrellm::warn {msg} { ::agent::log warn $msg }
@@ -355,8 +360,12 @@ proc ::agent::hello {} {
 # so rate computations know when they have no previous value.
 proc ::agent::tick {} {
     variable subs; variable interval; variable last; variable afterId; variable seq
-    variable errSeen; variable slowSeen
+    variable errSeen; variable slowSeen; variable batching
     set now [nowms]
+    # Flush the very first tick per plugin so fast panels populate immediately without
+    # waiting for slower ones (e.g. top's /proc scan); batch steady-state ticks into one
+    # write / SSH packet.
+    set batching [expr {$seq > 0}]
     foreach name $subs {
         if {![dict exists $::tkrellm::reg $name]} continue
         set s [dict get $::tkrellm::reg $name]
@@ -369,7 +378,8 @@ proc ::agent::tick {} {
         if {$l && $every > 0 && $now - $l + 100 < $every * 1000} continue
         set dt [expr {$l ? ($now - $l) / 1000.0 : 0}]
         set last($name) $now
-        set t0 [clock microseconds]
+        set checkSlow [expr {![info exists slowSeen($name)]}]
+        if {$checkSlow} { set t0 [clock microseconds] }
         if {[catch {{*}$cmd $dt} res]} {
             if {![info exists errSeen($name)]} {
                 set errSeen($name) 1
@@ -378,15 +388,19 @@ proc ::agent::tick {} {
             continue
         }
         # A collector that blocks stalls every panel: say so once.
-        set ms [expr {([clock microseconds] - $t0) / 1000.0}]
-        if {$ms > 250 && ![info exists slowSeen($name)]} {
-            set slowSeen($name) 1
-            log warn [format "plugin %s: collect blocked the agent for %.0f ms - use tkrellm::async for slow commands" $name $ms]
+        if {$checkSlow} {
+            set ms [expr {([clock microseconds] - $t0) / 1000.0}]
+            if {$ms > 250} {
+                set slowSeen($name) 1
+                log warn [format "plugin %s: collect blocked the agent for %.0f ms - use tkrellm::async for slow commands" $name $ms]
+            }
         }
         if {$res ne ""} { send data $name $res }
     }
     incr seq
     send beat $seq
+    set batching 0
+    flushOut
     # The first tick is followed quickly (300 ms) by a second one, so that rates appear
     # almost immediately instead of after a full interval.
     set afterId [after [expr {$seq == 1 ? 300 : $interval}] ::agent::tick]

@@ -201,10 +201,12 @@ proc run {} {
     set before [chart_images]
     set tkrellm::cfg(theme) Nord
     tkrellm::restyle
+    check "restyle does not duplicate samples in chart history" {[llength $tkrellm::hist(.f_cpu.cpu)] == $hbefore} "[llength $tkrellm::hist(.f_cpu.cpu)] vs $hbefore"
     update
     set after [chart_images]
     check "a theme change rebuilds the charts without leaking images ($before -> $after)" {$before == $after}
     check "history survived the theme change" {[llength $tkrellm::hist(.f_cpu.cpu)] >= $hbefore}
+    check "niceMax handles 0 with floor 0 without domain error" {![catch {tkrellm::niceMax 0 0} nm] && $nm > 0}
 
     # per-push cost, for information
     set c [new_chart c -series {rx tx} -auto 1 -floor 8192 -height 52 -lines 3]

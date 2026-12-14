@@ -21,11 +21,17 @@ namespace eval ::tkrellm::p::clock {
     # Called on every tick. Returns the data to send to the display.
     proc collect {dt} {
         set now [clock seconds]
-        # Offset from UTC: read the local wall-clock time as if it were UTC and
-        # subtract the real time. Correct across daylight-saving changes.
-        set fmt {%Y-%m-%d %H:%M:%S}
-        set wall [clock scan [clock format $now -format $fmt] -format $fmt -gmt 1]
-        return [dict create now $now offset [expr {$wall - $now}]]
+        # Offset from UTC via %z (±HHMM, correct across DST changes); fall back to wall-clock
+        # scan if the platform returns an unexpected format.
+        if {[scan [clock format $now -format %z] {%c%2d%2d} sign h m] == 3 &&
+            ($sign == 43 || $sign == 45)} {
+            set off [expr {($sign == 45 ? -1 : 1) * ($h * 3600 + $m * 60)}]
+        } else {
+            set fmt {%Y-%m-%d %H:%M:%S}
+            set wall [clock scan [clock format $now -format $fmt] -format $fmt -gmt 1]
+            set off [expr {$wall - $now}]
+        }
+        return [dict create now $now offset $off]
     }
 
     # ============================ runs on the display ==========================

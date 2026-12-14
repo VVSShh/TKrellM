@@ -90,6 +90,31 @@ proc run {} {
     check "an invalid option value is explained" {$failed && [string match "*invalid --scale*nope*" $msg]} $msg
     set failed [catch {exec wish $::root/tkrellm.tcl --no-config --histlen 0 2>@1} msg]
     check "an out-of-range histlen is explained" {$failed && [string match "*invalid --histlen*0*" $msg]} $msg
+
+    # Scale change updates wm minsize, and fractional scale does not drift width on save.
+    set tkrellm::cfg(scale) 2.0
+    tkrellm::restyle
+    update
+    set m2 [lindex [wm minsize .] 0]
+    set tkrellm::cfg(scale) 0.75
+    tkrellm::restyle
+    update
+    set m075 [lindex [wm minsize .] 0]
+    check "restyle updates wm minsize with scale ($m2 vs $m075)" {$m2 > $m075} "$m2 vs $m075"
+    set w0 $tkrellm::cfg(width)
+    tkrellm::saveConfig
+    check "fractional scale does not drift saved width ($w0 -> $tkrellm::cfg(width))" {$tkrellm::cfg(width) == $w0}
+
+    # UTF-8 settings round-trip cleanly even if system encoding is iso8859-1.
+    set origEnc [encoding system]
+    encoding system iso8859-1
+    tkrellm::pset top filter "caf\u00e9-\u03a3"
+    tkrellm::saveConfig
+    array unset tkrellm::pcfg
+    tkrellm::loadConfig $::rc
+    encoding system $origEnc
+    check "UTF-8 plugin settings round-trip under iso8859-1" {[tkrellm::pget top filter ""] eq "caf\u00e9-\u03a3"} [tkrellm::pget top filter ""]
+
     finish
 }
 after 0 run

@@ -21,6 +21,31 @@ proc run {} {
         [waitfor {[lsearch [pack slaves .] .status] >= 0 &&
                   [string match "*agent*" [.status cget -text]]} 5000]
     } [expr {[winfo exists .status] ? [.status cget -text] : "no status"}]
+
+    # A failed -build must not trigger a secondary -show error on onData.
+    proc ::bad_build {f fa} { error "build boom" }
+    proc ::bad_show {d} { error "show should not run" }
+    tkrellm::register badbuild -build ::bad_build -show ::bad_show -default 1
+    set tkrellm::lastData(badbuild) {x 1}
+    tkrellm::relayout
+    tkrellm::onData badbuild {x 2}
+    check "failed build marks panel unbuilt and skips show" {
+        $tkrellm::built(badbuild) == 0 && [count "*show should not run*"] == 0
+    } $::warnings
+
+    # Blank non-protocol lines must not overwrite diag with empty strings.
+    set savedDiag $tkrellm::conn::diag
+    set tkrellm::conn::diag {}
+    tkrellm::conn::handleLine "Permission denied"
+    tkrellm::conn::handleLine "   "
+    check "blank non-protocol lines are ignored in diag" {$tkrellm::conn::diag eq [list "Permission denied"]} $tkrellm::conn::diag
+    set tkrellm::conn::diag $savedDiag
+
+    # Invalid regexes in net/disk settings warn once instead of crashing collectors.
+    tkrellm::pset net exclude {[unclosed}
+    tkrellm::pset disk match {[unclosed}
+    check "invalid net exclude regex warns once" {[waitfor {[count "*net: bad exclude*"] == 1} 5000]} $::warnings
+    check "invalid disk match regex warns once" {[waitfor {[count "*disk: bad match*"] == 1} 5000]} $::warnings
     finish
 }
 after 0 run

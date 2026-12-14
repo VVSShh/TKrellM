@@ -74,8 +74,11 @@ namespace eval ::tkrellm::p::zfs {
         set zp [findZpool]
         if {$zp ne ""} {
             async zfs.list [list $zp list -Hp -o name,size,alloc,health] ::tkrellm::p::zfs::onList
-            if {[clock seconds] - $statusT >= 60} {
-                set statusT [clock seconds]
+            set now [nowms]
+            # dt == 0 on first collect or after the panel was hidden (which cancelled any
+            # in-flight zpool status): refresh immediately instead of waiting up to 60 s.
+            if {$dt == 0 || !$statusT || $now - $statusT >= 60000} {
+                set statusT $now
                 async zfs.status [list $zp status] ::tkrellm::p::zfs::onStatus
             }
         }
@@ -188,8 +191,10 @@ namespace eval ::tkrellm::p::zfs {
         }
         array set a {}
         foreach line [split [slurp $f] \n] {
-            # Lines are: name, type, value.
-            if {[regexp {^(\w+)\s+\d+\s+(\d+)\s*$} $line -> k v]} { set a($k) $v }
+            # Lines are: name, type, value. Only parse the four counters we use.
+            if {[regexp {^(size|c_max|hits|misses)\s+\d+\s+(\d+)\s*$} $line -> k v]} {
+                set a($k) $v
+            }
         }
         if {![info exists a(size)] || ![info exists a(c_max)] || $a(c_max) <= 0} {
             set arc {}
@@ -203,7 +208,9 @@ namespace eval ::tkrellm::p::zfs {
                 lassign $arcPrev ph pm
                 set dh [expr {$a(hits) - $ph}]
                 set dm [expr {$a(misses) - $pm}]
-                if {$dh + $dm > 0} { set hit [format "%.0f%%" [expr {100.0 * $dh / ($dh + $dm)}]] }
+                if {$dh >= 0 && $dm >= 0 && $dh + $dm > 0} {
+                    set hit [format "%.0f%%" [expr {100.0 * $dh / ($dh + $dm)}]]
+                }
             }
             set arcPrev [list $a(hits) $a(misses)]
         }
@@ -215,8 +222,7 @@ namespace eval ::tkrellm::p::zfs {
     # frame   the panel's frame; meters are created inside it on demand
     # layout  what the meters currently represent (pool names, ARC, zpool found);
     #         when it changes the meters are recreated
-    # data    last data received (kept so a rebuild can redraw it at once)
-    variable frame "" layout {__init__} data {}
+    variable frame "" layout {__init__}
 
     proc build {f fa} {
         variable frame; variable layout
@@ -226,9 +232,8 @@ namespace eval ::tkrellm::p::zfs {
 
     # Create the meters when the set of pools changed and update them in place. The
     # text shows usage, or the problem if there is one.
-    proc show {data_} {
-        variable frame; variable layout; variable data
-        set data $data_
+    proc show {data} {
+        variable frame; variable layout
         if {$frame eq "" || ![winfo exists $frame]} return
         set pools [dict get $data pools]
         set arc   [dict get $data arc]
@@ -256,7 +261,7 @@ namespace eval ::tkrellm::p::zfs {
             set shown $name
             if {[string length $shown] > 12} { set shown "[string range $shown 0 10]\u2026" }
             # An UNAVAIL pool has no size: draw an empty bar and show its state instead.
-            set frac [expr {$size > 0 ? double($alloc) / $size : 0.0}]
+            set frac [expr {$size > 0 ? min(1.0, max(0.0, double($alloc) / $size)) : 0.0}]
             set pct  [expr {int($frac * 100 + 0.5)}]
             # Bar color by fullness: normal, warm at 80%, red at 90%. Problems below
             # override it.

@@ -12,24 +12,35 @@ namespace eval ::tkrellm::p::disk {
 
     # prev  {bytes read, bytes written} counters at the previous sample
     # tot   bytes transferred since the agent started (not since boot)
-    variable prev {} tot {r 0 w 0}
+    variable prev {} tot {r 0 w 0} matchBad ""
 
     proc collect {dt} {
-        variable prev; variable tot
+        variable prev; variable tot; variable matchBad
         # Which devices to count: whole disks (sda, nvme0n1, mmcblk0, ...) but not
         # their partitions, which would count everything twice. A regular
         # expression, changeable in the settings file.
-        set match [pget disk match {^(sd[a-z]+|vd[a-z]+|xvd[a-z]+|hd[a-z]+|nvme\d+n\d+|mmcblk\d+)$}]
+        set defMatch {^(sd[a-z]+|vd[a-z]+|xvd[a-z]+|hd[a-z]+|nvme\d+n\d+|mmcblk\d+)$}
+        set match [pget disk match $defMatch]
+        if {[catch {regexp -- $match ""} err]} {
+            if {$match ne $matchBad} {
+                set matchBad $match
+                warn "disk: bad match \"$match\": $err"
+            }
+            set match $defMatch
+        }
         set r 0
         set w 0
         # Fields: major minor name, then counters. Field 5 is sectors read and field
         # 9 is sectors written; the kernel always counts sectors as 512 bytes.
         foreach line [split [slurp /proc/diskstats] \n] {
-            set f [string trim $line]
+            set f [regexp -all -inline {\S+} $line]
             if {[llength $f] < 10} continue
             if {![regexp -- $match [lindex $f 2]]} continue
-            set r [expr {$r + [lindex $f 5] * 512}]
-            set w [expr {$w + [lindex $f 9] * 512}]
+            set sr [lindex $f 5]
+            set sw [lindex $f 9]
+            if {![string is wideinteger -strict $sr] || ![string is wideinteger -strict $sw]} continue
+            set r [expr {$r + $sr * 512}]
+            set w [expr {$w + $sw * 512}]
         }
         set res ""
         # A rate needs a previous reading, so the first call only stores the counters.

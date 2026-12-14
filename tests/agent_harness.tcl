@@ -5,20 +5,14 @@ set root [file dirname [file dirname [file normalize [info script]]]]
 set secs [expr {$argc > 0 ? [lindex $argv 0] : 4}]
 set cmd  [expr {$argc > 1 ? [lindex $argv 1] : "tclsh"}]
 
-proc esc {s} {
-    set s [string map [list \\ \\\\ \n \\n \r \\r] $s]
-    set map {}
-    foreach c [lsort -unique [regexp -all -inline {[^\x20-\x7e]} $s]] {
-        scan $c %c n
-        lappend map $c [expr {$n > 0xffff ? [format {\U%08x} $n] : [format {\u%04x} $n]}]
-    }
-    return [string map $map $s]
-}
-proc unesc {s} { return [subst -nocommands -novariables $s] }
+source [file join $root lib codec.tcl]
+interp alias {} esc   {} ::tkrellm::codec::esc
+interp alias {} unesc {} ::tkrellm::codec::unesc
 proc slurp {f} { set h [open $f r]; fconfigure $h -encoding utf-8; set d [read $h]; close $h; return $d }
 
 set ch [open "|$cmd 2>@1" r+]
 fconfigure $ch -translation lf -buffering full -encoding ascii -blocking 0
+puts $ch [list uplevel #0 [slurp $root/lib/codec.tcl]]
 puts $ch [list uplevel #0 [slurp $root/lib/agent.tcl]]
 puts $ch ::agent::main
 set names {}

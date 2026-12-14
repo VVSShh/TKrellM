@@ -38,24 +38,10 @@ namespace eval ::tkrellm::conn {
 }
 
 # ------------------------------------------------------------------ codec
-# The wire is pure ASCII on one line per message; see lib/agent.tcl. These two procs are
-# the same as the agent's.
-
-proc ::tkrellm::conn::esc {s} {
-    set s [string map [list \\ \\\\ \n \\n \r \\r] $s]
-    set map {}
-    foreach c [lsort -unique [regexp -all -inline {[^\x20-\x7e]} $s]] {
-        scan $c %c n
-        # \u takes four hex digits; characters above U+FFFF (Tcl 9 and later) need \U.
-        if {$n > 0xffff} {
-            lappend map $c [format {\U%08x} $n]
-        } else {
-            lappend map $c [format {\u%04x} $n]
-        }
-    }
-    return [string map $map $s]
-}
-proc ::tkrellm::conn::unesc {s} { return [subst -nocommands -novariables $s] }
+# The wire is pure ASCII on one line per message; shared with the agent via lib/codec.tcl.
+source [file join $::tkrellm::home lib codec.tcl]
+interp alias {} ::tkrellm::conn::esc   {} ::tkrellm::codec::esc
+interp alias {} ::tkrellm::conn::unesc {} ::tkrellm::codec::unesc
 
 # ---------------------------------------------------------------- starting
 
@@ -130,6 +116,8 @@ proc ::tkrellm::conn::start {} {
     set diag {}
     set state connecting
     set startedAt [::tkrellm::nowms]
+    after cancel $watchId
+    set watchId [after 1000 ::tkrellm::conn::watch]
     if {[catch {command} argv]} { lost $argv; return }
     lassign [chan pipe] inR inW
     lassign [chan pipe] outR outW
@@ -151,8 +139,6 @@ proc ::tkrellm::conn::start {} {
     set sentSubs {__none__}
     set sentInterval 0
     if {[catch {bootstrap} err]} { lost "cannot send the agent: $err"; return }
-    after cancel $watchId
-    set watchId [after 1000 ::tkrellm::conn::watch]
     changed
 }
 
@@ -162,10 +148,14 @@ proc ::tkrellm::conn::start {} {
 # the process has already died the writes fail quietly; the read side then reports why.
 proc ::tkrellm::conn::bootstrap {} {
     variable wchan
+    set codec [::tkrellm::readfile [file join $::tkrellm::home lib codec.tcl]]
+    if {$codec eq ""} { error "lib/codec.tcl is missing or empty" }
+    if {[regexp {[^\x00-\x7f]} $codec]} { error "lib/codec.tcl must be pure ASCII" }
     set lib [::tkrellm::readfile [file join $::tkrellm::home lib agent.tcl]]
     if {$lib eq ""} { error "lib/agent.tcl is missing or empty" }
     if {[regexp {[^\x00-\x7f]} $lib]} { error "lib/agent.tcl must be pure ASCII" }
     catch {
+        puts $wchan [list uplevel #0 $codec]
         puts $wchan [list uplevel #0 $lib]
         puts $wchan ::agent::main
     }
@@ -254,9 +244,12 @@ proc ::tkrellm::conn::why {default} {
 proc ::tkrellm::conn::handleLine {line} {
     variable lastRx; variable diag
     if {[string range $line 0 5] ne "@@tk3 "} {
-        lappend diag [string trim $line]
-        if {[llength $diag] > 8} { set diag [lrange $diag end-7 end] }
-        changed
+        set t [string trim $line]
+        if {$t ne ""} {
+            lappend diag $t
+            if {[llength $diag] > 8} { set diag [lrange $diag end-7 end] }
+            changed
+        }
         return
     }
     set lastRx [::tkrellm::nowms]
@@ -305,7 +298,7 @@ proc ::tkrellm::conn::watch {} {
             sync
         }
     }
-    changed                              ;# refreshes the retry countdown
+    if {$state eq "lost"} { changed }    ;# refreshes the retry countdown
     set watchId [after 1000 ::tkrellm::conn::watch]
 }
 

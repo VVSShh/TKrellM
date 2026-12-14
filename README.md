@@ -247,6 +247,7 @@ local pipe or an ssh connection you start.
 
 ```
 tkrellm.tcl          display: window, menu, settings, themes, widgets, plugin registry
+lib/codec.tcl        wire codec (pure ASCII, shared by display and agent)
 lib/agent.tcl        the agent (pure ASCII, streamed to the monitored machine)
 lib/conn.tcl         starts the agent, speaks the protocol, reconnects
 plugins/*.tcl        built-in panels (clock cpu mem net disk fs zfs top procs sys)
